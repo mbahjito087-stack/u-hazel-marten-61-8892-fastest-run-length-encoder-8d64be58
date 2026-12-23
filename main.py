@@ -1,156 +1,120 @@
-"""Fast run-length encoding of one line of lowercase letters.
-
-Idea: view the line as a little-endian integer, so byte i of the integer
-is letter i of the line.  XOR with the integer shifted by one byte marks
-exactly the positions where the letter changes -- the end of each run.
-Everything after that is whole-array work in C (big-integer ops, byte
-translation, strided slice assignment); no Python loop touches individual
-letters or runs on the common path.
-
-Run lengths come from counting, for each position, how many equal
-letters immediately precede it.  A short chain of shift-and-AND steps
-builds that count capped at 4 (stopping early when no run is that long);
-two doubling steps then extend the cap to 8 and finally 10, which is
-cheaper than ten single steps on long lines.  Lengths up to 10 are
-written directly (10 via a placeholder byte that one C-level replace
-expands); longer runs, rare in every test shape, get a placeholder that
-a short repair loop expands using the true distance back to the
-previous run end.  All-length-1 lines and single-run lines are spotted
-with cheap C scans that bail out early on other inputs.
-"""
-
-from os import listdir
-
-# 0 stays 0, every other byte becomes 1.
-_TO_MARK = b"\x00" + b"\x01" * 255
-# Swap the two mark values.
-_SWAP_MARK = bytes((1, 0)) + bytes(254)
-# Translation for the laid-out letter/count array: count bytes 1..9 map
-# to their digit, 10 and 11 map to placeholders for "10" and for
-# "11 or more" (repaired with the true length), letters map to
-# themselves, and zero padding is deleted in the same pass.
-_LAYOUT = bytes(
-    (0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 2, 1)[i] if i < 12 else i
-    for i in range(256)
-)
+import os
 
 
-def encode(line):
-    """Return the run-length encoding of lowercase-letter bytes."""
-    size = len(line)
-    if size == 0:
+def encode(s):
+    n = len(s)
+    if n == 0:
         return b""
-    whole = int.from_bytes(line, "little")
-    # marks[i] == 1 exactly where a run ends: the letter differs from the
-    # next one, or it is the final letter (shifted-in zero differs).
-    marks = (whole ^ (whole >> 8)).to_bytes(size, "little")
-    marks = marks.translate(_TO_MARK)
-    if b"\x00" not in marks:
-        # Every run has length 1: just alternate letters with "1".
-        # The scan stops at the first longer run, so this costs almost
-        # nothing on inputs where it does not apply.
-        laid = bytearray(2 * size)
-        laid[0::2] = line
-        laid[1::2] = b"1" * size
-        return laid
-    if marks.find(b"\x01") == size - 1:
-        # One single run.  The find stops at the first run end, so this
-        # too is nearly free when it does not apply.
-        return line[:1] + str(size).encode()
-    marks_int = int.from_bytes(marks, "little")
-    # 0xFF at run ends, 0x00 elsewhere; masking keeps only run-end bytes.
-    end_mask = marks_int * 255
-    # p byte i is 1 exactly where the k letters before i all match their
-    # successors (k grows below); count byte i is how many equal letters
-    # immediately precede i, capped at k.  Start with k = 1, where
-    # p[i] says letter i-1 equals letter i.
-    same = int.from_bytes(marks.translate(_SWAP_MARK), "little")
-    p = same << 8
-    count = p
-    count2 = None
-    for step in range(3):
-        p &= p << 8
-        if not p:
-            break
-        count += p
-        if step == 0:
-            count2 = count
+    if n == 1 or (s[1] == s[0] and s == s[:1] * n):
+        return s[:1] + str(n).encode()
+    x = int.from_bytes(s, "little")
+    one = int.from_bytes(b"\x01" * n, "little")
+    m31 = one * 31
+    # Byte i of d is s[i] ^ s[i+1] (last byte: s[-1] & 31, still nonzero),
+    # so it is zero exactly where a run continues. Adding 31 per byte sets
+    # bit 5 exactly on the nonzero bytes; shifting it down to bit 0 and
+    # masking gives a 0/1 plane marking every run end.
+    d = (x ^ (x >> 8)) & m31
+    end = ((d + m31) >> 5) & one
+    # c has byte 1 where a letter continues the previous one, so the run
+    # length ending at a byte is 1 plus the consecutive c bytes ending
+    # there. a_k marks bytes with at least k consecutive c bytes ending
+    # there; s_k holds that count capped at k. Doubling: s_2k extends
+    # s_k by the s_k value k bytes earlier, gated on a_k.
+    c = (one - end) << 8
+    if not c:
+        out = bytearray(2 * n)
+        out[0::2] = s
+        out[1::2] = b"1" * n
+        return bytes(out)
+    a2 = c & (c << 8)
+    s2 = c + a2
+    longs = 0
+    if not a2:
+        total = one + s2
     else:
-        # p is now the k = 4 indicator and count is capped at 4.
-        # Doubling: count8[i] = count4[i] plus, where four equal
-        # letters precede i, count4[i-4] -- the masked shifted count.
-        count += (count << 32) & (p * 255)
-        p8 = p & (p << 32)
-        if p8:
-            # Extend the cap from 8 to 10 the same way with count2.
-            count += (count2 << 64) & (p8 * 255)
-    # Capped run length at run ends (11 means "11 or more"), 0 elsewhere.
-    capped = ((count + marks_int) & end_mask).to_bytes(size, "little")
-    letters = (whole & end_mask).to_bytes(size, "little")
-    # Lay out letter/count pairs positionally; one translation pass
-    # turns counts into digits and deletes the zero padding.
-    laid = bytearray(2 * size)
-    laid[0::2] = letters
-    laid[1::2] = capped
-    answer = laid.translate(_LAYOUT, delete=b"\x00")
-    if b"\x0b" in capped:
-        answer = _expand_long(answer, line, marks, capped)
-    return answer.replace(b"\x02", b"10")
-
-
-def _expand_long(answer, line, marks, capped):
-    """Replace placeholder 1 of each 11-or-longer run with its true count.
-
-    The true length is the distance from the run end back to the
-    previous run end.
-    """
+        s4 = s2 + ((s2 << 16) & (a2 * 255))
+        a4 = a2 & (a2 << 16)
+        if not a4:
+            total = one + s4
+        else:
+            s8 = s4 + ((s4 << 32) & (a4 * 255))
+            a8 = a4 & (a4 << 32)
+            total = one + s8
+            if a8:
+                # Byte 1 at run ends whose run has length at least 10.
+                longs = a8 & (c << 64) & end
+    # total is the run length capped at 9, per byte. Adding the longs
+    # plane turns the capped digit of a long run into ":" (one past
+    # "9"), a placeholder no genuine digit uses, repaired below.
+    mask = end * 255
+    letters = (x & mask).to_bytes(n, "little")
+    digits = ((total + one * 48 + longs) & mask).to_bytes(n, "little")
+    out = bytearray(2 * n)
+    out[0::2] = letters
+    out[1::2] = digits
+    base = bytes(out).translate(None, delete=b"\x00")
+    if not longs:
+        return base
+    if not (longs & (c << 72)):
+        # No run reaches length 11, so every placeholder is a run of
+        # exactly 10 and one replace repairs them all, however many.
+        return base.replace(b":", b"10")
+    # Repair runs of length >= 10, whose digit above is the placeholder.
+    end_b = end.to_bytes(n, "little")
+    long_b = longs.to_bytes(n, "little")
     parts = []
-    taken = 0
-    search = 0
-    while True:
-        end = capped.find(b"\x0b", search)
-        if end < 0:
-            break
-        before = marks.rfind(b"\x01", 0, end)
-        spot = answer.find(b"\x01", taken)
-        parts.append(answer[taken:spot - 1])
-        parts.append(bytes((line[end],)) + str(end - before).encode())
-        taken = spot + 1
-        search = end + 1
-    parts.append(answer[taken:])
+    prev_cut = 0
+    prev_pos = 0
+    cum_runs = 0
+    pos = long_b.find(1)
+    while pos != -1:
+        cum_runs += end_b.count(1, prev_pos, pos + 1)
+        prev_pos = pos + 1
+        digit_off = 2 * cum_runs - 1
+        ch = s[pos:pos + 1]
+        width = 64
+        while True:
+            start = pos + 1 - width
+            if start < 0:
+                start = 0
+            window = s[start:pos + 1]
+            stripped = window.rstrip(ch)
+            if stripped or start == 0:
+                run_len = len(window) - len(stripped)
+                break
+            width *= 16
+        parts.append(base[prev_cut:digit_off])
+        parts.append(str(run_len).encode())
+        prev_cut = digit_off + 1
+        pos = long_b.find(1, pos + 1)
+    parts.append(base[prev_cut:])
     return b"".join(parts)
 
 
 def main():
+    in_dir = "/input"
+    out_dir = "/output"
     try:
-        names = listdir("/input")
-        folder = "/input"
+        names = [name for name in os.listdir(in_dir) if name.endswith(".in")]
     except OSError:
-        # Local fallback only; the grader always provides /input.
-        names = listdir("input")
-        folder = "input"
-    name = names[0]
-    for candidate in names:
-        if candidate.endswith(".in"):
-            name = candidate
-            break
-    with open(folder + "/" + name, "rb") as handle:
-        line = handle.read()
-    if line.endswith(b"\n"):
-        line = line[:-1]
-        if line.endswith(b"\r"):
-            line = line[:-1]
-    stem = name[:-3] if name.endswith(".in") else name
-    out_folder = "/output" if folder == "/input" else "output"
-    try:
-        handle = open(out_folder + "/" + stem + ".out", "wb")
-    except OSError:
-        from os import makedirs
-        makedirs(out_folder, exist_ok=True)
-        handle = open(out_folder + "/" + stem + ".out", "wb")
-    with handle:
-        handle.write(encode(line))
-        handle.write(b"\n")
+        names = []
+    if not names:
+        in_dir = "input"
+        out_dir = "output"
+        try:
+            names = [name for name in os.listdir(in_dir) if name.endswith(".in")]
+        except OSError:
+            names = []
+    if not names:
+        return
+    name = sorted(names)[0]
+    with open(os.path.join(in_dir, name), "rb") as fh:
+        data = fh.read()
+    answer = encode(data.rstrip(b"\r\n"))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, name[:-3] + ".out"), "wb") as fh:
+        fh.write(answer + b"\n")
 
 
 if __name__ == "__main__":
