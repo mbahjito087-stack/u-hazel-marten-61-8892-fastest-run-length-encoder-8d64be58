@@ -1,157 +1,123 @@
-"""Run-length encoder tuned for speed.
+"""Fast run-length encoding of one line of lowercase letters.
 
-The whole line is treated as one little-endian integer, so byte i of the
-integer is letter i of the line.  XORing the integer with itself shifted
-by one byte marks every position whose letter differs from the next one:
-exactly the last letter of each run.  From those end marks, a short chain
-of shifted ANDs counts how many equal letters precede each run end
-(capped, with longer runs repaired afterwards), and masked byte strings
-are interleaved and stripped of their zero padding to form the answer.
-All heavy lifting happens inside C loops (big-int ops, translate, slice
-assignment); there is no per-letter or per-run Python loop on the hot path.
+Idea: view the line as a little-endian integer, so byte i of the integer
+is letter i of the line.  XOR with the integer shifted by one byte marks
+exactly the positions where the letter changes -- the end of each run.
+Everything after that is whole-array work in C (big-integer ops, byte
+translation, strided slice assignment); no Python loop touches individual
+letters or runs on the common path.
+
+Run lengths come from counting, for each position, how many equal
+letters immediately precede it.  A short chain of shift-and-AND steps
+builds that count capped at 4 (stopping early when no run is that long);
+two doubling steps then extend the cap to 8 and finally 10, which is
+cheaper than ten single steps on long lines.  Lengths up to 10 are
+written directly (10 via a placeholder byte that one C-level replace
+expands); longer runs, rare in every test shape, get a placeholder that
+a short repair loop expands using the true distance back to the
+previous run end.  All-length-1 lines and single-run lines are spotted
+with cheap C scans that bail out early on other inputs.
 """
 
-from os import listdir, makedirs
+from os import listdir
 
-# Byte-translation tables.  Only the first few entries are ever reached;
-# the rest are padding to the required 256 entries.
-_END_MARK = b"\x00" + b"\x01" * 255            # 0 -> 0, nonzero -> 1
-_FLIP = bytes([1, 0]) + bytes(254)             # 0 -> 1, 1 -> 0
-# Indexed by capped run length (0 = padding, 1..10 exact, 11 = "11 or more").
-_ONES = bytes([0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 1]) + bytes(244)
-_TENS = bytes([0] * 10 + [49, 0]) + bytes(244)
-# Same idea indexed by run length minus one, for the split-based path:
-# 0..8 -> ones digit of 1..9, 9 -> "10", 10 or more -> placeholder.
-_ONES_M1 = bytes([49, 50, 51, 52, 53, 54, 55, 56, 57, 48]) + b"\x01" * 246
-_TENS_M1 = bytes([0] * 9 + [49]) + bytes(246)
-_LONG_M1 = bytes(10) + b"\x01" * 246  # 1 exactly where length-1 >= 10
+# 0 stays 0, every other byte becomes 1.
+_TO_MARK = b"\x00" + b"\x01" * 255
+# Swap the two mark values.
+_SWAP_MARK = bytes((1, 0)) + bytes(254)
+# Translation for the laid-out letter/count array: count bytes 1..9 map
+# to their digit, 10 and 11 map to placeholders for "10" and for
+# "11 or more" (repaired with the true length), letters map to
+# themselves, and zero padding is deleted in the same pass.
+_LAYOUT = bytes(
+    (0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 2, 1)[i] if i < 12 else i
+    for i in range(256)
+)
 
 
-def encode(data):
-    """Return the run-length encoding of lowercase-letter bytes `data`."""
-    n = len(data)
-    if n == 0:
+def encode(line):
+    """Return the run-length encoding of lowercase-letter bytes."""
+    size = len(line)
+    if size == 0:
         return b""
-    whole = int.from_bytes(data, "little")
-    # ends[i] == 1 exactly where a run finishes (letter differs from the
-    # following letter, or it is the final letter).
-    ends = (whole ^ (whole >> 8)).to_bytes(n, "little").translate(_END_MARK)
-    ends_int = int.from_bytes(ends, "little")
-    mask = ends_int * 255  # 0xFF at run ends, 0x00 elsewhere
-    if n >= 600000 and (ends.find(b"\x00" * 256) < 0 or _few_runs(ends)):
-        # On long lines whose runs are all short (or which have only a
-        # handful of runs), splitting the end marks and measuring the
-        # pieces in C beats the streak chain, whose cost grows with the
-        # line length rather than the run count.  A run longer than 255
-        # would overflow the one-byte piece lengths, so that case keeps
-        # the streak path unless there are too few runs to matter.
-        return _encode_by_splitting(data, whole, ends, mask)
-    # same_next[i] == 1 where letter i equals letter i+1.
-    same_next = int.from_bytes(ends.translate(_FLIP), "little")
-    # streak byte i = number of equal letters immediately before i,
-    # capped at 10: term s has byte i set iff the s letters before i all
-    # match their successors, and each term follows from the previous by
-    # one shift and AND.  The chain stops early once no run is longer.
-    streak = 0
-    term = same_next << 8
-    for _ in range(10):
-        if not term:
+    whole = int.from_bytes(line, "little")
+    # marks[i] == 1 exactly where a run ends: the letter differs from the
+    # next one, or it is the final letter (shifted-in zero differs).
+    marks = (whole ^ (whole >> 8)).to_bytes(size, "little")
+    marks = marks.translate(_TO_MARK)
+    if b"\x00" not in marks:
+        # Every run has length 1: just alternate letters with "1".
+        # The scan stops at the first longer run, so this costs almost
+        # nothing on inputs where it does not apply.
+        laid = bytearray(2 * size)
+        laid[0::2] = line
+        laid[1::2] = b"1" * size
+        return laid
+    if marks.find(b"\x01") == size - 1:
+        # One single run.  The find stops at the first run end, so this
+        # too is nearly free when it does not apply.
+        return line[:1] + str(size).encode()
+    marks_int = int.from_bytes(marks, "little")
+    # 0xFF at run ends, 0x00 elsewhere; masking keeps only run-end bytes.
+    end_mask = marks_int * 255
+    # p byte i is 1 exactly where the k letters before i all match their
+    # successors (k grows below); count byte i is how many equal letters
+    # immediately precede i, capped at k.  Start with k = 1, where
+    # p[i] says letter i-1 equals letter i.
+    same = int.from_bytes(marks.translate(_SWAP_MARK), "little")
+    p = same << 8
+    count = p
+    count2 = None
+    for step in range(3):
+        p &= p << 8
+        if not p:
             break
-        streak += term
-        term &= term << 8
-    # Capped run length at run ends, zero elsewhere (11 means "11+").
-    lengths = ((streak + ends_int) & mask).to_bytes(n, "little")
-    letters = (whole & mask).to_bytes(n, "little")
-    # Lay out letter / tens / ones triples positionally, then delete the
-    # zero padding (non-end positions and absent tens digits).
-    laid_out = bytearray(3 * n)
-    laid_out[0::3] = letters
-    laid_out[1::3] = lengths.translate(_TENS)
-    laid_out[2::3] = lengths.translate(_ONES)
-    answer = bytes(laid_out).translate(None, delete=b"\x00")
-    if b"\x0b" in lengths:
-        answer = _repair_long_runs(answer, data, ends, lengths)
-    return answer
+        count += p
+        if step == 0:
+            count2 = count
+    else:
+        # p is now the k = 4 indicator and count is capped at 4.
+        # Doubling: count8[i] = count4[i] plus, where four equal
+        # letters precede i, count4[i-4] -- the masked shifted count.
+        count += (count << 32) & (p * 255)
+        p8 = p & (p << 32)
+        if p8:
+            # Extend the cap from 8 to 10 the same way with count2.
+            count += (count2 << 64) & (p8 * 255)
+    # Capped run length at run ends (11 means "11 or more"), 0 elsewhere.
+    capped = ((count + marks_int) & end_mask).to_bytes(size, "little")
+    letters = (whole & end_mask).to_bytes(size, "little")
+    # Lay out letter/count pairs positionally; one translation pass
+    # turns counts into digits and deletes the zero padding.
+    laid = bytearray(2 * size)
+    laid[0::2] = letters
+    laid[1::2] = capped
+    answer = laid.translate(_LAYOUT, delete=b"\x00")
+    if b"\x0b" in capped:
+        answer = _expand_long(answer, line, marks, capped)
+    return answer.replace(b"\x02", b"10")
 
 
-def _few_runs(ends):
-    """True when the line has fewer than 1000 runs.
+def _expand_long(answer, line, marks, capped):
+    """Replace placeholder 1 of each 11-or-longer run with its true count.
 
-    Probing with find stops as soon as the thousandth run end shows up,
-    which is far cheaper than counting every end mark.
-    """
-    pos = -1
-    for _ in range(1000):
-        pos = ends.find(b"\x01", pos + 1)
-        if pos < 0:
-            return True
-    return False
-
-
-def _encode_by_splitting(data, whole, ends, mask):
-    """Encode via piece lengths between run-end marks.
-
-    Splitting `ends` on its 1 bytes yields one piece per run whose length
-    is the run length minus one (the final empty piece is dropped).
-    Letters are the masked line with padding deleted.  Runs of 11 or
-    more get a placeholder byte, repaired from the piece lengths.
-    """
-    letters = (whole & mask).to_bytes(len(data), "little")
-    letters = letters.translate(None, delete=b"\x00")
-    pieces = ends.split(b"\x01")
-    del pieces[-1]
-    try:
-        lengths_m1 = bytes(map(len, pieces))
-    except ValueError:
-        # A piece longer than 255: only possible with very few runs
-        # (see the caller's check), so capping in Python is cheap.
-        lengths_m1 = bytes([min(len(piece), 200) for piece in pieces])
-    laid_out = bytearray(3 * len(pieces))
-    laid_out[0::3] = letters
-    laid_out[1::3] = lengths_m1.translate(_TENS_M1)
-    laid_out[2::3] = lengths_m1.translate(_ONES_M1)
-    answer = bytes(laid_out).translate(None, delete=b"\x00")
-    marker = lengths_m1.translate(_LONG_M1)
-    if b"\x01" not in marker:
-        return answer
-    parts = []
-    answer_pos = 0
-    search_from = 0
-    while True:
-        run = marker.find(b"\x01", search_from)
-        if run < 0:
-            break
-        placeholder = answer.find(b"\x01", answer_pos)
-        parts.append(answer[answer_pos:placeholder - 1])
-        parts.append(bytes([letters[run]])
-                     + str(len(pieces[run]) + 1).encode())
-        answer_pos = placeholder + 1
-        search_from = run + 1
-    parts.append(answer[answer_pos:])
-    return b"".join(parts)
-
-
-def _repair_long_runs(answer, data, ends, lengths):
-    """Replace the placeholder byte of each 11-or-longer run.
-
-    Such runs carry a single \\x01 byte where their count belongs; the
-    true length is the distance back to the previous run end.
+    The true length is the distance from the run end back to the
+    previous run end.
     """
     parts = []
-    answer_pos = 0
-    search_from = 0
+    taken = 0
+    search = 0
     while True:
-        end = lengths.find(b"\x0b", search_from)
+        end = capped.find(b"\x0b", search)
         if end < 0:
             break
-        previous_end = ends.rfind(b"\x01", 0, end)
-        count = end - previous_end
-        placeholder = answer.find(b"\x01", answer_pos)
-        parts.append(answer[answer_pos:placeholder - 1])
-        parts.append(bytes([data[end]]) + str(count).encode())
-        answer_pos = placeholder + 1
-        search_from = end + 1
-    parts.append(answer[answer_pos:])
+        before = marks.rfind(b"\x01", 0, end)
+        spot = answer.find(b"\x01", taken)
+        parts.append(answer[taken:spot - 1])
+        parts.append(bytes((line[end],)) + str(end - before).encode())
+        taken = spot + 1
+        search = end + 1
+    parts.append(answer[taken:])
     return b"".join(parts)
 
 
@@ -169,20 +135,22 @@ def main():
             name = candidate
             break
     with open(folder + "/" + name, "rb") as handle:
-        data = handle.read()
-    if data.endswith(b"\n"):
-        data = data[:-1]
-        if data.endswith(b"\r"):
-            data = data[:-1]
+        line = handle.read()
+    if line.endswith(b"\n"):
+        line = line[:-1]
+        if line.endswith(b"\r"):
+            line = line[:-1]
     stem = name[:-3] if name.endswith(".in") else name
     out_folder = "/output" if folder == "/input" else "output"
     try:
         handle = open(out_folder + "/" + stem + ".out", "wb")
     except OSError:
+        from os import makedirs
         makedirs(out_folder, exist_ok=True)
         handle = open(out_folder + "/" + stem + ".out", "wb")
     with handle:
-        handle.write(encode(data) + b"\n")
+        handle.write(encode(line))
+        handle.write(b"\n")
 
 
 if __name__ == "__main__":
